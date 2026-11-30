@@ -19,6 +19,7 @@ path = "src/bin/mornoom_api.rs"
 [dependencies]
 anyhow = "1"
 arc-swap = "1"
+async-stream = "0.3"
 axum = "0.8"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }

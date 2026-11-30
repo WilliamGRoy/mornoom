@@ -3,10 +3,18 @@ use arc_swap::ArcSwap;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
-    routing::get,
+    response::{
+        sse::{Event, Sse},
+        IntoResponse,
+    },
+    routing::{get, post},
     Json, Router,
 };
+use futures_util::stream::Stream;
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgListener;
+use std::convert::Infallible;
+use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::Parser;
 use mornoom::csr::{MmapCsr, NodeMeta, PackedEdgeAttr};
@@ -17,7 +25,6 @@ use mornoom::ppr::{compute_6hop_ppr_scores, explain_top_contributors, MmapPprSco
 use mornoom::view::{GraphView, LiveGraphView};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -139,10 +146,18 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(AppState { db, snapshot });
 
-    let app = Router::new()
-        .route("/api/v1/companies/search", get(search_companies))
-        .route("/api/v1/companies/{number}/dossier", get(get_company_dossier))
-        .with_state(state);
+let app = Router::new()
+    .route("/api/v1/companies/search", get(search_companies))
+    .route("/api/v1/companies/{number}/dossier", get(get_company_dossier))
+    .route("/api/v1/watchlist", get(list_watchlist))
+    .route(
+        "/api/v1/watchlist/{number}/toggle",
+        post(toggle_watchlist_company),
+    )
+    .route("/api/v1/alerts", get(list_alerts))
+    .route("/api/v1/alerts/stream", get(stream_alerts_sse))
+    .route("/api/v1/alerts/{id}/read", post(mark_alert_read))
+    .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(args.bind_addr)
         .await
@@ -835,3 +850,219 @@ fn escape_like(s: &str) -> String {
         .replace('%', "\\%")
         .replace('_', "\\_")
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchlistItemDto {
+    company_number: String,
+    company_name: String,
+    node_id: u32,
+    ppr_score_100: f32,
+    note: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleWatchlistResponseDto {
+    company_number: String,
+    watched: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleWatchlistBody {
+    note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct RiskAlertDto {
+    #[sqlx(rename = "alert_id")]
+    alert_id: i64,
+    #[sqlx(rename = "company_number")]
+    company_number: String,
+    #[sqlx(rename = "company_name")]
+    company_name: String,
+    severity: String,
+    title: String,
+    detail: String,
+    #[sqlx(rename = "ppr_score_100")]
+    ppr_score_100: f32,
+    #[sqlx(rename = "is_read")]
+    is_read: bool,
+    #[sqlx(rename = "created_at")]
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertsQuery {
+    #[serde(default = "default_alerts_limit")]
+    limit: i64,
+}
+
+fn default_alerts_limit() -> i64 {
+    25
+}
+
+async fn list_watchlist(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<WatchlistItemDto>>, ApiError> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        company_number: String,
+        company_name: String,
+        node_id: i32,
+        note: Option<String>,
+        created_at: DateTime<Utc>,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT w.company_number, c.company_name, w.node_id, w.note, w.created_at
+         FROM watched_companies w
+         JOIN companies c ON c.company_number = w.company_number
+         ORDER BY w.created_at DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let snap = state.snapshot.load_full();
+    let items = rows
+        .into_iter()
+        .filter_map(|r| {
+            let uid = u32::try_from(r.node_id).ok()?;
+            Some(WatchlistItemDto {
+                company_number: r.company_number,
+                company_name: r.company_name,
+                node_id: uid,
+                ppr_score_100: snap.score_0_to_100(uid),
+                note: r.note,
+                created_at: r.created_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+async fn toggle_watchlist_company(
+    State(state): State<Arc<AppState>>,
+    Path(raw_number): Path<String>,
+    body: Option<Json<ToggleWatchlistBody>>,
+) -> Result<Json<ToggleWatchlistResponseDto>, ApiError> {
+    let company_number = normalize_uk_company_number(&raw_number)
+        .ok_or_else(|| ApiError::bad_request("invalid UK company number"))?;
+
+    let node_id: i32 = sqlx::query_scalar(
+        "SELECT node_id FROM companies WHERE company_number = $1",
+    )
+    .bind(&company_number)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::not_found(format!("company {company_number} not found")))?;
+
+    let deleted = sqlx::query(
+        "DELETE FROM watched_companies WHERE company_number = $1",
+    )
+    .bind(&company_number)
+    .execute(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    if deleted.rows_affected() > 0 {
+        return Ok(Json(ToggleWatchlistResponseDto {
+            company_number,
+            watched: false,
+        }));
+    }
+
+    let note = body.and_then(|b| b.note.clone());
+    sqlx::query(
+        "INSERT INTO watched_companies (company_number, node_id, note)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (company_number) DO UPDATE SET note = EXCLUDED.note",
+    )
+    .bind(&company_number)
+    .bind(node_id)
+    .bind(note)
+    .execute(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(ToggleWatchlistResponseDto {
+        company_number,
+        watched: true,
+    }))
+}
+
+async fn list_alerts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AlertsQuery>,
+) -> Result<Json<Vec<RiskAlertDto>>, ApiError> {
+    let limit = query.limit.clamp(1, 100);
+    let rows = sqlx::query_as::<_, RiskAlertDto>(
+        "SELECT alert_id, company_number, company_name, severity, title, detail, ppr_score_100, is_read, created_at
+         FROM risk_alerts
+         ORDER BY alert_id DESC
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(rows))
+}
+
+async fn mark_alert_read(
+    State(state): State<Arc<AppState>>,
+    Path(alert_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query("UPDATE risk_alerts SET is_read = TRUE WHERE alert_id = $1")
+        .bind(alert_id)
+        .execute(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stream_alerts_sse(
+    State(state): State<Arc<AppState>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let mut listener = PgListener::connect_with(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+    listener
+        .listen("mornoom_alerts")
+        .await
+        .map_err(ApiError::internal)?;
+
+    let stream = async_stream::stream! {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), listener.recv()).await {
+                Ok(Ok(notif)) => {
+                    yield Ok(Event::default().event("risk_alert").data(notif.payload()));
+                }
+                Ok(Err(_)) => {
+                    yield Ok(Event::default().event("error").data("{\"message\":\"pg_listener_error\"}"));
+                    break;
+                }
+                Err(_) => {
+                    // Periodic keep-alive comment prevents idle proxy/browser timeouts
+                    yield Ok(Event::default().comment("keepalive"));
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
+}
+

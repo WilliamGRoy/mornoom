@@ -1,0 +1,634 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Background,
+  Controls,
+  MarkerType,
+  MiniMap,
+  ReactFlow,
+  type Edge,
+} from "@xyflow/react";
+import { AlertTriangle, Flame, GitBranch, Layers, X } from "lucide-react";
+import { EntityNode, type EntityFlowNode } from "./EntityNode";
+import type {
+  CompanyRiskDossierDto,
+  DossierEdgeDto,
+  DossierEntityDto,
+  RiskBand,
+} from "../types/dossier";
+
+interface RiskDossierViewerProps {
+  companyNumber: string;
+  maxHops?: number;
+  includePhoenix?: boolean;
+}
+
+type HighlightSelection =
+  | { kind: "none" }
+  | { kind: "nearest" }
+  | { kind: "ppr"; index: number }
+  | { kind: "phoenix"; index: number };
+
+const NODE_TYPES = { entity: EntityNode };
+
+const RISK_BADGE_STYLES: Record<RiskBand, string> = {
+  low: "bg-emerald-100 text-emerald-800 border-emerald-200",
+  elevated: "bg-amber-100 text-amber-900 border-amber-200",
+  high: "bg-orange-100 text-orange-900 border-orange-200",
+  critical: "bg-rose-100 text-rose-900 border-rose-200",
+};
+
+function computeHopMap(dossier: CompanyRiskDossierDto): Map<number, number> {
+  const hops = new Map<number, number>();
+  const adj = new Map<number, number[]>();
+
+  const addUndirected = (a: number, b: number) => {
+    const listA = adj.get(a) ?? [];
+    listA.push(b);
+    adj.set(a, listA);
+
+    const listB = adj.get(b) ?? [];
+    listB.push(a);
+    adj.set(b, listB);
+  };
+
+  for (const e of dossier.edges) {
+    addUndirected(e.src, e.dst);
+  }
+
+  const root = dossier.targetNodeId;
+  hops.set(root, 0);
+  const queue: number[] = [root];
+
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    const d = hops.get(curr)!;
+    for (const nxt of adj.get(curr) ?? []) {
+      if (!hops.has(nxt)) {
+        hops.set(nxt, d + 1);
+        queue.push(nxt);
+      }
+    }
+  }
+
+  for (const key of Object.keys(dossier.entities)) {
+    const id = Number(key);
+    if (!hops.has(id)) {
+      hops.set(id, 1);
+    }
+  }
+
+  return hops;
+}
+
+function formatYearRange(
+  fromYear: number | null,
+  toYear: number | null,
+): string {
+  if (fromYear && toYear) return `${fromYear}–${toYear}`;
+  if (fromYear) return `From ${fromYear}`;
+  if (toYear) return `To ${toYear}`;
+  return "Dates unknown";
+}
+
+export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
+  companyNumber,
+  maxHops = 3,
+  includePhoenix = true,
+}) => {
+  const [dossier, setDossier] = useState<CompanyRiskDossierDto | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [highlight, setHighlight] = useState<HighlightSelection>({
+    kind: "none",
+  });
+  const [selectedEntity, setSelectedEntity] = useState<DossierEntityDto | null>(
+    null,
+  );
+  const [selectedEdge, setSelectedEdge] = useState<DossierEdgeDto | null>(null);
+
+  useEffect(() => {
+    const cleaned = companyNumber.trim();
+    if (!cleaned) return;
+
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    setHighlight({ kind: "none" });
+    setSelectedEntity(null);
+    setSelectedEdge(null);
+
+    const params = new URLSearchParams({
+      maxHops: String(maxHops),
+      includePhoenix: String(includePhoenix),
+    });
+
+    fetch(
+      `/api/v1/companies/${encodeURIComponent(cleaned)}/dossier?${params.toString()}`,
+      {
+        signal: controller.signal,
+      },
+    )
+      .then(async (res) => {
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `HTTP ${res.status}`);
+        }
+        return (await res.json()) as CompanyRiskDossierDto;
+      })
+      .then((data: CompanyRiskDossierDto) => {
+        setDossier(data);
+        setSelectedEntity(data.entities[String(data.targetNodeId)] ?? null);
+      })
+      .catch((err: unknown) => {
+        if ((err as Error).name !== "AbortError") {
+          setError((err as Error).message || "Failed to load dossier");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [companyNumber, maxHops, includePhoenix]);
+
+  const highlightedPathSet = useMemo<Set<number> | null>(() => {
+    if (!dossier || highlight.kind === "none") return null;
+    if (highlight.kind === "nearest" && dossier.nearestRiskPath) {
+      return new Set(dossier.nearestRiskPath);
+    }
+    if (highlight.kind === "ppr") {
+      const c = dossier.pprContributors[highlight.index];
+      if (c) return new Set(c.pathNodeIds);
+    }
+    if (highlight.kind === "phoenix" && dossier.phoenix) {
+      const ch = dossier.phoenix.chains[highlight.index];
+      if (ch) return new Set(ch.pathNodeIds);
+    }
+    return null;
+  }, [dossier, highlight]);
+
+  const highlightedEdgePairs = useMemo<Set<string>>(() => {
+    const pairs = new Set<string>();
+    if (!dossier || highlight.kind === "none") return pairs;
+
+    let path: number[] | undefined;
+    if (highlight.kind === "nearest")
+      path = dossier.nearestRiskPath ?? undefined;
+    if (highlight.kind === "ppr")
+      path = dossier.pprContributors[highlight.index]?.pathNodeIds;
+    if (highlight.kind === "phoenix")
+      path = dossier.phoenix?.chains[highlight.index]?.pathNodeIds;
+
+    if (!path) return pairs;
+    for (let i = 0; i + 1 < path.length; i++) {
+      pairs.add(`${path[i]}->${path[i + 1]}`);
+      pairs.add(`${path[i + 1]}->${path[i]}`);
+    }
+    return pairs;
+  }, [dossier, highlight]);
+
+  const { nodes, edges } = useMemo<{
+    nodes: EntityFlowNode[];
+    edges: Edge[];
+  }>(() => {
+    if (!dossier) return { nodes: [], edges: [] };
+
+    const hopMap = computeHopMap(dossier);
+    const columns = new Map<number, DossierEntityDto[]>();
+
+    for (const entity of Object.values(dossier.entities)) {
+      const h =
+        entity.nodeId === dossier.targetNodeId
+          ? 0
+          : (hopMap.get(entity.nodeId) ?? 1);
+      const bucket = columns.get(h) ?? [];
+      bucket.push(entity);
+      columns.set(h, bucket);
+    }
+
+    const sortedHops = Array.from(columns.keys()).sort((a, b) => a - b);
+    const flowNodes: EntityFlowNode[] = [];
+
+    for (const hop of sortedHops) {
+      const bucket = columns.get(hop)!;
+      bucket.sort((a, b) => a.label.localeCompare(b.label));
+      const x = hop * 340;
+
+      bucket.forEach((entity, idx) => {
+        const y = idx * 135;
+        const isTarget = entity.nodeId === dossier.targetNodeId;
+        const isHighlighted = highlightedPathSet
+          ? highlightedPathSet.has(entity.nodeId)
+          : false;
+        const isDimmed = highlightedPathSet ? !isHighlighted : false;
+
+        flowNodes.push({
+          id: String(entity.nodeId),
+          type: "entity",
+          position: { x, y },
+          data: {
+            entity,
+            hop,
+            isTarget,
+            isHighlighted,
+            isDimmed,
+          },
+        });
+      });
+    }
+
+    const flowEdges: Edge[] = dossier.edges.map((e, idx) => {
+      const onPath =
+        highlightedEdgePairs.has(`${e.src}->${e.dst}`) ||
+        highlightedEdgePairs.has(`${e.dst}->${e.src}`);
+      const isDimmed = highlightedPathSet ? !onPath : false;
+
+      return {
+        id: `e-${e.src}-${e.dst}-${e.kind}-${idx}`,
+        source: String(e.src),
+        target: String(e.dst),
+        label: e.kind.replaceAll("_", " "),
+        animated: onPath,
+        style: {
+          stroke: onPath ? "#d97706" : e.active ? "#64748b" : "#cbd5e1",
+          strokeWidth: onPath ? 2.5 : 1.5,
+          strokeDasharray: e.active ? undefined : "4 4",
+          opacity: isDimmed ? 0.2 : 1,
+        },
+        labelStyle: {
+          fontSize: 10,
+          fontWeight: onPath ? 600 : 400,
+          fill: onPath ? "#92400e" : "#475569",
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          width: 14,
+          height: 14,
+          color: onPath ? "#d97706" : "#64748b",
+        },
+        data: { rawEdge: e },
+      };
+    });
+
+    return { nodes: flowNodes, edges: flowEdges };
+  }, [dossier, highlightedPathSet, highlightedEdgePairs]);
+
+  if (loading) {
+    return (
+      <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-600">
+        Loading risk dossier for {companyNumber}…
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+        <div className="font-semibold">Unable to load dossier</div>
+        <div className="mt-1 font-mono text-xs">{error}</div>
+      </div>
+    );
+  }
+
+  if (!dossier) {
+    return null;
+  }
+
+  const targetEntity = dossier.entities[String(dossier.targetNodeId)];
+  const band = dossier.riskSummary.riskBand;
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Top Risk Summary Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 className="truncate text-lg font-bold text-slate-900">
+              {targetEntity?.label ?? `Node ${dossier.targetNodeId}`}
+            </h2>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold uppercase ${RISK_BADGE_STYLES[band]}`}
+            >
+              {band}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-slate-500">
+            <span>
+              PPR Score: {dossier.riskSummary.networkPprScore100.toFixed(1)}/100
+            </span>
+            <span>
+              Nearest Risk:{" "}
+              {dossier.riskSummary.nearestRiskHops != null
+                ? `${dossier.riskSummary.nearestRiskHops} hop(s)`
+                : "none in subgraph"}
+            </span>
+            <span>
+              Traversal: {dossier.provenance.traversalMs.toFixed(2)} ms
+            </span>
+            <span>Watermark: #{dossier.provenance.snapshotWatermarkSeq}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {dossier.nearestRiskPath && (
+            <button
+              type="button"
+              onClick={() =>
+                setHighlight((prev) =>
+                  prev.kind === "nearest"
+                    ? { kind: "none" }
+                    : { kind: "nearest" },
+                )
+              }
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                highlight.kind === "nearest"
+                  ? "border-amber-600 bg-amber-600 text-white"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Nearest Risk Path
+            </button>
+          )}
+
+          {highlight.kind !== "none" && (
+            <button
+              type="button"
+              onClick={() => setHighlight({ kind: "none" })}
+              className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+            >
+              Clear Highlight
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Graph Canvas + Explanations/Inspector */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <div className="h-[580px] overflow-hidden rounded-xl border border-slate-200 bg-slate-50 shadow-sm lg:col-span-8">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={NODE_TYPES}
+            fitView
+            onNodeClick={(_evt, node) => {
+              setSelectedEdge(null);
+              setSelectedEntity(dossier.entities[node.id] ?? null);
+            }}
+            onEdgeClick={(_evt, edge) => {
+              const raw = (
+                edge.data as { rawEdge?: DossierEdgeDto } | undefined
+              )?.rawEdge;
+              if (raw) {
+                setSelectedEntity(null);
+                setSelectedEdge(raw);
+              }
+            }}
+          >
+            <Background gap={18} size={1} color="#cbd5e1" />
+            <Controls />
+            <MiniMap zoomable pannable className="!bg-white" />
+          </ReactFlow>
+        </div>
+
+        {/* Right Panel: Contributors, Phoenix Chains & Selected Inspector */}
+        <div className="flex max-h-[580px] flex-col gap-3 overflow-y-auto lg:col-span-4">
+          {/* Selected Node or Edge Inspector */}
+          {(selectedEntity || selectedEdge) && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <Layers className="h-3.5 w-3.5" />
+                  {selectedEntity
+                    ? "Entity Inspector"
+                    : "Relationship Inspector"}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedEntity(null);
+                    setSelectedEdge(null);
+                  }}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  aria-label="Close inspector"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {selectedEntity && (
+                <div className="mt-2.5 space-y-2 text-xs text-slate-700">
+                  <div className="text-sm font-bold text-slate-900">
+                    {selectedEntity.label}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    Node #{selectedEntity.nodeId} · {selectedEntity.kind} ·{" "}
+                    {selectedEntity.externalKey}
+                  </div>
+                  {selectedEntity.company && (
+                    <div className="space-y-1 rounded-lg bg-slate-50 p-2.5">
+                      <div>
+                        <span className="font-semibold">Company No:</span>{" "}
+                        {selectedEntity.company.companyNumber}
+                      </div>
+                      {selectedEntity.company.postcode && (
+                        <div>
+                          <span className="font-semibold">Postcode:</span>{" "}
+                          {selectedEntity.company.postcode}
+                        </div>
+                      )}
+                      {selectedEntity.company.incorporatedOn && (
+                        <div>
+                          <span className="font-semibold">Incorporated:</span>{" "}
+                          {selectedEntity.company.incorporatedOn}
+                        </div>
+                      )}
+                      {selectedEntity.company.dissolvedOn && (
+                        <div>
+                          <span className="font-semibold">Dissolved:</span>{" "}
+                          {selectedEntity.company.dissolvedOn}
+                        </div>
+                      )}
+                      {selectedEntity.company.sicCodes.length > 0 && (
+                        <div>
+                          <span className="font-semibold">SIC Codes:</span>{" "}
+                          {selectedEntity.company.sicCodes.join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {selectedEntity.person && (
+                    <div className="space-y-1 rounded-lg bg-slate-50 p-2.5">
+                      {selectedEntity.person.nationality && (
+                        <div>
+                          <span className="font-semibold">Nationality:</span>{" "}
+                          {selectedEntity.person.nationality}
+                        </div>
+                      )}
+                      <div>
+                        <span className="font-semibold">ECCTA IDV:</span>{" "}
+                        {selectedEntity.person.idvState}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {selectedEdge && (
+                <div className="mt-2.5 space-y-1.5 text-xs text-slate-700">
+                  <div className="font-mono font-semibold text-slate-900">
+                    {dossier.entities[String(selectedEdge.src)]?.label ??
+                      selectedEdge.src}{" "}
+                    →{" "}
+                    {dossier.entities[String(selectedEdge.dst)]?.label ??
+                      selectedEdge.dst}
+                  </div>
+                  <div>
+                    <span className="font-semibold">Type:</span>{" "}
+                    {selectedEdge.kind}
+                  </div>
+                  <div>
+                    <span className="font-semibold">Status:</span>{" "}
+                    {selectedEdge.active ? "Active" : "Ceased / Historical"}
+                  </div>
+                  <div>
+                    <span className="font-semibold">Confidence:</span>{" "}
+                    {selectedEdge.confidence}%
+                  </div>
+                  <div>
+                    <span className="font-semibold">Window:</span>{" "}
+                    {formatYearRange(
+                      selectedEdge.fromYear,
+                      selectedEdge.toYear,
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* PPR Risk Contributors */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <GitBranch className="h-3.5 w-3.5" />
+              Top PPR Risk Contributors ({dossier.pprContributors.length})
+            </div>
+
+            {dossier.pprContributors.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">
+                No risk-seeded contributors found within 6 hops.
+              </p>
+            ) : (
+              <div className="mt-2.5 space-y-2">
+                {dossier.pprContributors.map((c, idx) => {
+                  const active =
+                    highlight.kind === "ppr" && highlight.index === idx;
+                  const seedLabel =
+                    dossier.entities[String(c.seedNodeId)]?.label ??
+                    `Node #${c.seedNodeId}`;
+                  return (
+                    <button
+                      key={`${c.seedNodeId}-${idx}`}
+                      type="button"
+                      onClick={() =>
+                        setHighlight(
+                          active
+                            ? { kind: "none" }
+                            : { kind: "ppr", index: idx },
+                        )
+                      }
+                      className={`w-full rounded-lg border p-2.5 text-left text-xs transition ${
+                        active
+                          ? "border-amber-500 bg-amber-50"
+                          : "border-slate-200 bg-white hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-semibold text-slate-900">
+                        <span className="truncate">{seedLabel}</span>
+                        <span className="ml-2 shrink-0 font-mono text-amber-700">
+                          {c.sharePct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-slate-500">
+                        {c.hops} hop(s) · {c.pathNodeIds.join(" → ")}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Phoenix Chains */}
+          {dossier.phoenix && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <Flame className="h-3.5 w-3.5 text-orange-600" />
+                  Phoenix Chains ({dossier.phoenix.chains.length})
+                </div>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {dossier.phoenix.distinctDistressedAncestors} distressed
+                  ancestor(s)
+                </span>
+              </div>
+
+              {dossier.phoenix.chains.length === 0 ? (
+                <p className="mt-2 text-xs text-slate-500">
+                  No 4–6 hop distressed ancestor chains detected.
+                </p>
+              ) : (
+                <div className="mt-2.5 space-y-2">
+                  {dossier.phoenix.chains.map((ch, idx) => {
+                    const active =
+                      highlight.kind === "phoenix" && highlight.index === idx;
+                    const ancLabel =
+                      dossier.entities[String(ch.ancestorCompanyId)]?.label ??
+                      `Company #${ch.ancestorCompanyId}`;
+                    return (
+                      <button
+                        key={`${ch.ancestorCompanyId}-${ch.hops}-${idx}`}
+                        type="button"
+                        onClick={() =>
+                          setHighlight(
+                            active
+                              ? { kind: "none" }
+                              : { kind: "phoenix", index: idx },
+                          )
+                        }
+                        className={`w-full rounded-lg border p-2.5 text-left text-xs transition ${
+                          active
+                            ? "border-amber-500 bg-amber-50"
+                            : "border-slate-200 bg-white hover:bg-slate-50"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between font-semibold text-slate-900">
+                          <span className="truncate">{ancLabel}</span>
+                          <span className="ml-2 shrink-0 font-mono text-orange-700">
+                            score {ch.boostedScore.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-2 font-mono text-[11px] text-slate-500">
+                          <span>{ch.hops} hops</span>
+                          {ch.sicDivisionMatch && <span>SIC match</span>}
+                          {ch.postcodePrefixMatch && (
+                            <span>Postcode match</span>
+                          )}
+                        </div>
+                        <div className="mt-1 truncate font-mono text-[10px] text-slate-400">
+                          {ch.pathNodeIds.join(" → ")}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -89,7 +89,6 @@ fn overlay_tombstone_and_disqualified_flip_affect_contributors() {
     assert!((live_contribs[0].share_pct - 100.0).abs() < 1e-4);
 }
 
-
 #[test]
 fn detect_phoenix_chains_4_to_6_hops_and_continuity() {
     // Forward edges (src -> dst) so walking incoming edges (`for_each_in`)

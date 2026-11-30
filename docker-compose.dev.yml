@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:18
+    container_name: mornoom-pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mornoom
+      POSTGRES_USER: mornoom_dev
+      POSTGRES_PASSWORD: devpassword
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg18_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mornoom_dev -d mornoom"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    container_name: mornoom-azurite
+    restart: unless-stopped
+    command: "azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose"
+    ports:
+      - "127.0.0.1:10000:10000"
+    volumes:
+      - azurite_data:/data
+
+volumes:
+  pg18_data:
+  azurite_data:

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, Sse},
         IntoResponse,
@@ -10,13 +10,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::stream::Stream;
-use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgListener;
-use std::convert::Infallible;
-use std::time::Duration;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use clap::Parser;
+use futures_util::stream::Stream;
 use mornoom::csr::{MmapCsr, NodeMeta, PackedEdgeAttr};
 use mornoom::normalize_uk_company_number;
 use mornoom::overlay::DeltaOverlay;
@@ -25,12 +21,19 @@ use mornoom::ppr::{compute_6hop_ppr_scores, explain_top_contributors, MmapPprSco
 use mornoom::view::{GraphView, LiveGraphView};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{
+    postgres::{PgListener, PgPoolOptions},
+    PgPool,
+};
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(about = "mornoom local Axum API for company search and multi-hop risk dossiers")]
@@ -54,6 +57,18 @@ struct Args {
     /// Local bind address
     #[arg(long, env = "API_BIND_ADDR", default_value = "127.0.0.1:8080")]
     bind_addr: SocketAddr,
+
+    /// Path to Typst dossier template
+    #[arg(
+        long,
+        env = "DOSSIER_TEMPLATE_PATH",
+        default_value = "./templates/uk_dossier.typ"
+    )]
+    dossier_template_path: PathBuf,
+
+    /// Typst CLI executable name or full path
+    #[arg(long, env = "TYPST_BIN", default_value = "typst")]
+    typst_bin: String,
 }
 
 struct GraphSnapshot {
@@ -76,6 +91,8 @@ impl GraphSnapshot {
 struct AppState {
     db: PgPool,
     snapshot: Arc<ArcSwap<GraphSnapshot>>,
+    dossier_template_path: PathBuf,
+    typst_bin: String,
 }
 
 struct ApiError {
@@ -144,20 +161,30 @@ async fn main() -> Result<()> {
         delta,
     }));
 
-    let state = Arc::new(AppState { db, snapshot });
+    let state = Arc::new(AppState {
+        db,
+        snapshot,
+        dossier_template_path: args.dossier_template_path,
+        typst_bin: args.typst_bin,
+    });
 
-let app = Router::new()
-    .route("/api/v1/companies/search", get(search_companies))
-    .route("/api/v1/companies/{number}/dossier", get(get_company_dossier))
-    .route("/api/v1/watchlist", get(list_watchlist))
-    .route(
-        "/api/v1/watchlist/{number}/toggle",
-        post(toggle_watchlist_company),
-    )
-    .route("/api/v1/alerts", get(list_alerts))
-    .route("/api/v1/alerts/stream", get(stream_alerts_sse))
-    .route("/api/v1/alerts/{id}/read", post(mark_alert_read))
-    .with_state(state);
+    let app = Router::new()
+        .route("/api/v1/companies/search", get(search_companies))
+        .route("/api/v1/companies/{number}/dossier", get(get_company_dossier))
+        .route(
+            "/api/v1/companies/{number}/dossier/export.pdf",
+            get(export_dossier_pdf),
+        )
+        .route("/api/v1/companies/{number}/exports", get(list_dossier_exports))
+        .route("/api/v1/watchlist", get(list_watchlist))
+        .route(
+            "/api/v1/watchlist/{number}/toggle",
+            post(toggle_watchlist_company),
+        )
+        .route("/api/v1/alerts", get(list_alerts))
+        .route("/api/v1/alerts/stream", get(stream_alerts_sse))
+        .route("/api/v1/alerts/{id}/read", post(mark_alert_read))
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(args.bind_addr)
         .await
@@ -478,7 +505,23 @@ async fn get_company_dossier(
     Path(raw_number): Path<String>,
     Query(query): Query<DossierQuery>,
 ) -> Result<Json<CompanyRiskDossierDto>, ApiError> {
-    let company_number = normalize_uk_company_number(&raw_number)
+    let dossier = build_company_dossier(
+        &state,
+        &raw_number,
+        query.max_hops,
+        query.include_phoenix,
+    )
+    .await?;
+    Ok(Json(dossier))
+}
+
+async fn build_company_dossier(
+    state: &AppState,
+    raw_number: &str,
+    max_hops: u8,
+    include_phoenix: bool,
+) -> Result<CompanyRiskDossierDto, ApiError> {
+    let company_number = normalize_uk_company_number(raw_number)
         .ok_or_else(|| ApiError::bad_request("invalid UK company number"))?;
 
     let target_node_id_i32: i32 = sqlx::query_scalar(
@@ -493,8 +536,7 @@ async fn get_company_dossier(
     let target_node_id = u32::try_from(target_node_id_i32)
         .map_err(|_| ApiError::internal("invalid node_id"))?;
 
-    let max_hops = query.max_hops.clamp(1, 6);
-    let include_phoenix = query.include_phoenix;
+    let max_hops = max_hops.clamp(1, 6);
     let snap = state.snapshot.load_full();
 
     let trav = tokio::task::spawn_blocking(move || -> Result<TraversalResult, ApiError> {
@@ -527,12 +569,21 @@ async fn get_company_dossier(
         let mut nearest_risk_path: Option<Vec<u32>> = None;
         let mut nearest_risk_hops: Option<u8> = None;
 
+const MAX_BFS_NODES: usize = 120;
+
         while let Some((curr, d)) = queue.pop_front() {
-            if d >= max_hops {
+            if d >= max_hops || hop_of.len() >= MAX_BFS_NODES {
+                continue;
+            }
+            // Keep supernodes (e.g. virtual offices) visible as leaf nodes without fanning out
+            if curr != target_node_id && view.node_meta(curr).is_supernode() {
                 continue;
             }
             let next_d = d + 1;
             let mut visit_nbr = |nbr: u32| {
+                if hop_of.len() >= MAX_BFS_NODES {
+                    return;
+                }
                 let n_meta = view.node_meta(nbr);
                 if n_meta.is_supernode() && next_d > 2 {
                     return;
@@ -610,7 +661,7 @@ async fn get_company_dossier(
     .await
     .map_err(ApiError::internal)??;
 
-    // Batched PostgreSQL hydration in two concurrent queries
+    // Batched PostgreSQL hydration in concurrent queries
     let id_slice: Vec<i32> = trav
         .subgraph_node_ids
         .iter()
@@ -663,16 +714,20 @@ async fn get_company_dossier(
     let delta = snap.delta.read();
     let view = LiveGraphView::new(&snap.csr, &delta);
 
-    let mut entities: HashMap<String, DossierEntityDto> = HashMap::with_capacity(trav.subgraph_node_ids.len());
+    let mut entities: HashMap<String, DossierEntityDto> =
+        HashMap::with_capacity(trav.subgraph_node_ids.len());
     for &uid in &trav.subgraph_node_ids {
         let meta = view.node_meta(uid);
         let base = base_map.get(&uid);
         let co = co_map.get(&uid);
         let person = person_map.get(&uid);
 
-        let kind_str = match co.is_some().then_some(1).or_else(|| person.is_some().then_some(2)).unwrap_or_else(|| {
-            base.map(|b| b.node_kind).unwrap_or(meta.kind() as i16)
-        }) {
+        let kind_str = match co
+            .is_some()
+            .then_some(1)
+            .or_else(|| person.is_some().then_some(2))
+            .unwrap_or_else(|| base.map(|b| b.node_kind).unwrap_or(meta.kind() as i16))
+        {
             1 => "company",
             2 => "person",
             3 => "address",
@@ -807,7 +862,7 @@ async fn get_company_dossier(
         trav.distinct_distressed_ancestors,
     );
 
-    Ok(Json(CompanyRiskDossierDto {
+    Ok(CompanyRiskDossierDto {
         target_node_id: trav.target_node_id,
         risk_summary: RiskSummaryDto {
             network_ppr_score_100: trav.ppr_score_100,
@@ -824,7 +879,7 @@ async fn get_company_dossier(
             snapshot_watermark_seq: trav.watermark_seq,
             generated_at: Utc::now(),
         },
-    }))
+    })
 }
 
 fn compute_risk_band(
@@ -850,6 +905,451 @@ fn escape_like(s: &str) -> String {
         .replace('%', "\\%")
         .replace('_', "\\_")
 }
+
+// ---------------------------------------------------------------------------
+// 3. Typst PDF/A-2u Dossier Export + SHA-256 Audit Log
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDossierQuery {
+    #[serde(default = "default_max_hops")]
+    max_hops: u8,
+    #[serde(default = "default_include_phoenix")]
+    include_phoenix: bool,
+    pdf_standard: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DossierExportPayload {
+    export_id: String,
+    generated_at_utc: String,
+    pdf_standard: String,
+    snapshot_watermark: i64,
+    delta_seq: i64,
+    company_number: String,
+    company_name: String,
+    company_status: String,
+    postcode: Option<String>,
+    ppr_score_100: f32,
+    max_hops: u8,
+    include_phoenix: bool,
+    node_count: usize,
+    edge_count: usize,
+    contributors: Vec<ExportContributor>,
+    phoenix_chains: Vec<ExportPhoenixChain>,
+    entities: Vec<ExportEntityRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportContributor {
+    seed_node_id: u32,
+    seed_label: String,
+    hops: u8,
+    share_pct: f32,
+    path_summary: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportPhoenixChain {
+    ancestor_label: String,
+    hops: u8,
+    boosted_score: f32,
+    path_summary: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportEntityRow {
+    kind: String,
+    label: String,
+    flags_summary: String,
+    idv_state: String,
+    ppr_score_100: f32,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct ExportAuditRecord {
+    export_id: String,
+    company_number: String,
+    company_name: String,
+    max_hops: i16,
+    include_phoenix: bool,
+    ppr_score_100: f32,
+    snapshot_watermark: i64,
+    delta_seq: i64,
+    pdf_standard: String,
+    payload_sha256: String,
+    pdf_sha256: String,
+    pdf_size_bytes: i32,
+    requested_by: String,
+    created_at: DateTime<Utc>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sanitize_pdf_standard(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("a-2u").trim().to_ascii_lowercase().as_str() {
+        "a-2b" => "a-2b",
+        "a-2u" => "a-2u",
+        "a-3b" => "a-3b",
+        "a-3u" => "a-3u",
+        "1.7" => "1.7",
+        _ => "a-2u",
+    }
+}
+
+fn format_entity_flags(f: &EntityFlagsDto) -> String {
+    let mut parts = Vec::new();
+    if f.sanctioned {
+        parts.push("Sanctioned");
+    }
+    if f.disqualified {
+        parts.push("Disqualified");
+    }
+    if f.insolvent {
+        parts.push("Insolvent");
+    }
+    if f.supernode {
+        parts.push("Supernode");
+    }
+    if f.active {
+        parts.push("Active");
+    }
+    if parts.is_empty() {
+        "None".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+async fn compile_dossier_pdf(
+    typst_bin: String,
+    template_path: PathBuf,
+    export_id: String,
+    pdf_standard: &'static str,
+    payload_json: Vec<u8>,
+) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let work_dir = std::env::temp_dir().join(format!("mornoom_export_{export_id}"));
+        std::fs::create_dir_all(&work_dir)
+            .with_context(|| format!("creating temp work dir {}", work_dir.display()))?;
+        let _guard = TempDirGuard(work_dir.clone());
+
+        let local_tpl = work_dir.join("uk_dossier.typ");
+        let local_json = work_dir.join("payload.json");
+        let local_pdf = work_dir.join("dossier.pdf");
+
+        std::fs::copy(FsPath::new(&template_path), &local_tpl)
+            .with_context(|| format!("copying Typst template {}", template_path.display()))?;
+        std::fs::write(&local_json, &payload_json)
+            .with_context(|| format!("writing payload {}", local_json.display()))?;
+
+        let output = std::process::Command::new(&typst_bin)
+            .arg("compile")
+            .arg("--root")
+            .arg(&work_dir)
+            .arg("--pdf-standard")
+            .arg(pdf_standard)
+            .arg("--input")
+            .arg("data_file=payload.json")
+            .arg(&local_tpl)
+            .arg(&local_pdf)
+            .output()
+            .with_context(|| format!("spawning Typst CLI `{typst_bin}`"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("typst compile failed ({}): {}", output.status, stderr.trim());
+        }
+
+        let pdf_bytes = std::fs::read(&local_pdf)
+            .with_context(|| format!("reading compiled PDF {}", local_pdf.display()))?;
+        Ok(pdf_bytes)
+    })
+    .await
+    .context("Typst worker task panicked")?
+}
+
+async fn export_dossier_pdf(
+    State(state): State<Arc<AppState>>,
+    Path(raw_number): Path<String>,
+    Query(query): Query<ExportDossierQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let max_hops = query.max_hops.clamp(1, 6);
+    let include_phoenix = query.include_phoenix;
+    let pdf_standard = sanitize_pdf_standard(query.pdf_standard.as_deref());
+
+    let dossier = build_company_dossier(&state, &raw_number, max_hops, include_phoenix).await?;
+
+    // Mint a time-ordered UUIDv7 natively in PostgreSQL 18
+    let export_id: String = sqlx::query_scalar("SELECT uuidv7()::text")
+        .fetch_one(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let target_entity = dossier.entities.get(&dossier.target_node_id.to_string());
+    let company_number = target_entity
+        .and_then(|e| e.company.as_ref())
+        .map(|c| c.company_number.clone())
+        .or_else(|| normalize_uk_company_number(&raw_number))
+        .unwrap_or_else(|| raw_number.clone());
+    let company_name = target_entity
+        .map(|e| e.label.clone())
+        .unwrap_or_else(|| company_number.clone());
+    let company_status = target_entity
+        .map(|e| {
+            if e.flags.insolvent {
+                "Insolvent / Liquidation".to_string()
+            } else if e.flags.active {
+                "Active".to_string()
+            } else {
+                "Dissolved / Inactive".to_string()
+            }
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+    let postcode = target_entity
+        .and_then(|e| e.company.as_ref())
+        .and_then(|c| c.postcode.clone());
+
+    let entity_label = |id: u32| -> String {
+        dossier
+            .entities
+            .get(&id.to_string())
+            .map(|e| e.label.clone())
+            .unwrap_or_else(|| format!("Node #{id}"))
+    };
+    let fmt_path = |ids: &[u32]| -> String {
+        ids.iter()
+            .map(|&id| entity_label(id))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    };
+
+    let contributors: Vec<ExportContributor> = dossier
+        .ppr_contributors
+        .iter()
+        .map(|c| ExportContributor {
+            seed_node_id: c.seed_node_id,
+            seed_label: entity_label(c.seed_node_id),
+            hops: c.hops,
+            share_pct: c.share_pct,
+            path_summary: fmt_path(&c.path_node_ids),
+        })
+        .collect();
+
+    let phoenix_chains: Vec<ExportPhoenixChain> = dossier
+        .phoenix
+        .as_ref()
+        .map(|p| {
+            p.chains
+                .iter()
+                .map(|ch| {
+                    let mut tags = Vec::new();
+                    if ch.sic_division_match {
+                        tags.push("SIC match");
+                    }
+                    if ch.postcode_prefix_match {
+                        tags.push("Postcode match");
+                    }
+                    let path_str = fmt_path(&ch.path_node_ids);
+                    let path_summary = if tags.is_empty() {
+                        path_str
+                    } else {
+                        format!("{path_str} [{}]", tags.join(", "))
+                    };
+                    ExportPhoenixChain {
+                        ancestor_label: entity_label(ch.ancestor_company_id),
+                        hops: ch.hops,
+                        boosted_score: ch.boosted_score,
+                        path_summary,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let snap = state.snapshot.load_full();
+    let mut entity_rows: Vec<(bool, f32, u32, ExportEntityRow)> = dossier
+        .entities
+        .values()
+        .map(|e| {
+            let score = snap.score_0_to_100(e.node_id);
+            let row = ExportEntityRow {
+                kind: e.kind.to_string(),
+                label: e.label.clone(),
+                flags_summary: format_entity_flags(&e.flags),
+                idv_state: e
+                    .person
+                    .as_ref()
+                    .map(|p| p.idv_state.to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+                ppr_score_100: score,
+            };
+            (e.node_id == dossier.target_node_id, score, e.node_id, row)
+        })
+        .collect();
+
+    // Put target entity first, then highest PPR score, then ascending node_id
+    entity_rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let entities: Vec<ExportEntityRow> = entity_rows
+        .into_iter()
+        .take(40)
+        .map(|(_, _, _, row)| row)
+        .collect();
+
+    let snapshot_watermark = dossier.provenance.snapshot_watermark_seq;
+    // Update to read the live DeltaOverlay sequence once streaming delta writes are wired
+    let delta_seq = snapshot_watermark;
+
+    let payload = DossierExportPayload {
+        export_id: export_id.clone(),
+        generated_at_utc: dossier
+            .provenance
+            .generated_at
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+        pdf_standard: pdf_standard.to_string(),
+        snapshot_watermark,
+        delta_seq,
+        company_number: company_number.clone(),
+        company_name: company_name.clone(),
+        company_status,
+        postcode,
+        ppr_score_100: dossier.risk_summary.network_ppr_score_100,
+        max_hops,
+        include_phoenix,
+        node_count: dossier.entities.len(),
+        edge_count: dossier.edges.len(),
+        contributors,
+        phoenix_chains,
+        entities,
+    };
+
+    let payload_bytes = serde_json::to_vec(&payload).map_err(ApiError::internal)?;
+    let payload_sha256 = sha256_hex(&payload_bytes);
+
+    let pdf_bytes = compile_dossier_pdf(
+        state.typst_bin.clone(),
+        state.dossier_template_path.clone(),
+        export_id.clone(),
+        pdf_standard,
+        payload_bytes,
+    )
+    .await
+    .map_err(ApiError::internal)?;
+
+    let pdf_sha256 = sha256_hex(&pdf_bytes);
+    let pdf_size_bytes = i32::try_from(pdf_bytes.len()).unwrap_or(i32::MAX);
+
+    sqlx::query(
+        r#"
+        INSERT INTO dossier_export_audit (
+            export_id, company_number, company_name, max_hops, include_phoenix,
+            ppr_score_100, snapshot_watermark, delta_seq, pdf_standard,
+            payload_sha256, pdf_sha256, pdf_size_bytes, requested_by
+        )
+        VALUES (($1::text)::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "#,
+    )
+    .bind(&export_id)
+    .bind(&company_number)
+    .bind(&company_name)
+    .bind(max_hops as i16)
+    .bind(include_phoenix)
+    .bind(dossier.risk_summary.network_ppr_score_100)
+    .bind(snapshot_watermark)
+    .bind(delta_seq)
+    .bind(pdf_standard)
+    .bind(&payload_sha256)
+    .bind(&pdf_sha256)
+    .bind(pdf_size_bytes)
+    .bind("local_dev")
+    .execute(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"mornoom-dossier-{company_number}.pdf\""
+        ))
+        .map_err(ApiError::internal)?,
+    );
+    headers.insert(
+        "x-mornoom-export-id",
+        HeaderValue::from_str(&export_id).map_err(ApiError::internal)?,
+    );
+    headers.insert(
+        "x-mornoom-sha256",
+        HeaderValue::from_str(&pdf_sha256).map_err(ApiError::internal)?,
+    );
+    headers.insert(
+        "x-mornoom-payload-sha256",
+        HeaderValue::from_str(&payload_sha256).map_err(ApiError::internal)?,
+    );
+
+    Ok((headers, pdf_bytes))
+}
+
+async fn list_dossier_exports(
+    State(state): State<Arc<AppState>>,
+    Path(raw_number): Path<String>,
+) -> Result<Json<Vec<ExportAuditRecord>>, ApiError> {
+    let company_number = normalize_uk_company_number(&raw_number)
+        .ok_or_else(|| ApiError::bad_request("invalid UK company number"))?;
+
+    let rows = sqlx::query_as::<_, ExportAuditRecord>(
+        r#"
+        SELECT
+            export_id::text AS export_id,
+            company_number, company_name, max_hops, include_phoenix,
+            ppr_score_100, snapshot_watermark, delta_seq, pdf_standard,
+            payload_sha256, pdf_sha256, pdf_size_bytes, requested_by, created_at
+        FROM dossier_export_audit
+        WHERE company_number = $1
+        ORDER BY created_at DESC
+        LIMIT 25
+        "#,
+    )
+    .bind(&company_number)
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(rows))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Watchlist & Live Alerts (SSE)
+// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1065,4 +1565,3 @@ async fn stream_alerts_sse(
             .text("ping"),
     ))
 }
-

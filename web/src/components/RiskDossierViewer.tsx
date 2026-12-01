@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Background,
   Controls,
@@ -7,7 +7,18 @@ import {
   ReactFlow,
   type Edge,
 } from "@xyflow/react";
-import { AlertTriangle, Flame, GitBranch, Layers, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  FileCheck2,
+  Flame,
+  GitBranch,
+  Layers,
+  Loader2,
+  X,
+} from "lucide-react";
 import { EntityNode, type EntityFlowNode } from "./EntityNode";
 import type {
   CompanyRiskDossierDto,
@@ -20,6 +31,23 @@ interface RiskDossierViewerProps {
   companyNumber: string;
   maxHops?: number;
   includePhoenix?: boolean;
+}
+
+interface ExportAuditRecordDto {
+  exportId: string;
+  companyNumber: string;
+  companyName: string;
+  maxHops: number;
+  includePhoenix: boolean;
+  pprScore100: number;
+  snapshotWatermark: number;
+  deltaSeq: number;
+  pdfStandard: string;
+  payloadSha256: string;
+  pdfSha256: string;
+  pdfSizeBytes: number;
+  requestedBy: string;
+  createdAt: string;
 }
 
 type HighlightSelection =
@@ -36,6 +64,35 @@ const RISK_BADGE_STYLES: Record<RiskBand, string> = {
   high: "bg-orange-100 text-orange-900 border-orange-200",
   critical: "bg-rose-100 text-rose-900 border-rose-200",
 };
+
+function formatIdvStatus(idvState: string): {
+  label: string;
+  className: string;
+} {
+  switch (idvState) {
+    case "verification_shown":
+      return {
+        label: "Verified",
+        className: "border-emerald-200 bg-emerald-50 text-emerald-700",
+      };
+    case "verification_ended":
+      return {
+        label: "Verification Ended",
+        className: "border-amber-200 bg-amber-50 text-amber-800",
+      };
+    default:
+      return {
+        label: "No Info Returned",
+        className: "border-slate-200 bg-slate-100 text-slate-600",
+      };
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 function computeHopMap(dossier: CompanyRiskDossierDto): Map<number, number> {
   const hops = new Map<number, number>();
@@ -106,6 +163,30 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
   );
   const [selectedEdge, setSelectedEdge] = useState<DossierEdgeDto | null>(null);
 
+  const [exporting, setExporting] = useState<boolean>(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exports, setExports] = useState<ExportAuditRecordDto[]>([]);
+  const [copiedSha, setCopiedSha] = useState<string | null>(null);
+
+  const loadExports = useCallback(
+    async (coNum: string, signal?: AbortSignal) => {
+      try {
+        const res = await fetch(
+          `/api/v1/companies/${encodeURIComponent(coNum)}/exports`,
+          { signal },
+        );
+        if (!res.ok) return;
+        const rows = (await res.json()) as ExportAuditRecordDto[];
+        setExports(rows);
+      } catch (err: unknown) {
+        if ((err as Error).name !== "AbortError") {
+          setExports([]);
+        }
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     const cleaned = companyNumber.trim();
     if (!cleaned) return;
@@ -113,6 +194,7 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
     const controller = new AbortController();
     setLoading(true);
     setError(null);
+    setExportError(null);
     setHighlight({ kind: "none" });
     setSelectedEntity(null);
     setSelectedEdge(null);
@@ -150,8 +232,64 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         }
       });
 
+    void loadExports(cleaned, controller.signal);
+
     return () => controller.abort();
-  }, [companyNumber, maxHops, includePhoenix]);
+  }, [companyNumber, maxHops, includePhoenix, loadExports]);
+
+  const handleExportPdf = async () => {
+    if (!dossier) return;
+    const targetCoNum =
+      dossier.entities[String(dossier.targetNodeId)]?.company?.companyNumber ??
+      companyNumber.trim();
+
+    setExporting(true);
+    setExportError(null);
+
+    try {
+      const params = new URLSearchParams({
+        maxHops: String(maxHops),
+        includePhoenix: String(includePhoenix),
+        pdfStandard: "a-2u",
+      });
+
+      const res = await fetch(
+        `/api/v1/companies/${encodeURIComponent(targetCoNum)}/dossier/export.pdf?${params.toString()}`,
+      );
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || `Export failed (HTTP ${res.status})`);
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `mornoom-dossier-${targetCoNum}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      await loadExports(targetCoNum);
+    } catch (err: unknown) {
+      setExportError((err as Error).message || "Failed to export PDF/A-2u");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCopySha = async (sha: string) => {
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedSha(sha);
+      window.setTimeout(() => {
+        setCopiedSha((prev) => (prev === sha ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard API unavailable in restricted context
+    }
+  };
 
   const highlightedPathSet = useMemo<Set<number> | null>(() => {
     if (!dossier || highlight.kind === "none") return null;
@@ -217,7 +355,7 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
       const x = hop * 340;
 
       bucket.forEach((entity, idx) => {
-        const y = idx * 135;
+        const y = (idx - (bucket.length - 1) / 2) * 145;
         const isTarget = entity.nodeId === dossier.targetNodeId;
         const isHighlighted = highlightedPathSet
           ? highlightedPathSet.has(entity.nodeId)
@@ -332,6 +470,20 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExportPdf()}
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900 bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {exporting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {exporting ? "Exporting PDF/A-2u…" : "Export PDF/A-2u"}
+          </button>
+
           {dossier.nearestRiskPath && (
             <button
               type="button"
@@ -365,10 +517,28 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         </div>
       </div>
 
+      {exportError && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+          <div>
+            <span className="font-semibold">PDF export error:</span>{" "}
+            <span className="font-mono">{exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="rounded p-0.5 text-rose-500 hover:bg-rose-100"
+            aria-label="Dismiss export error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Main Graph Canvas + Explanations/Inspector */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="h-[580px] overflow-hidden rounded-xl border border-slate-200 bg-slate-50 shadow-sm lg:col-span-8">
           <ReactFlow
+            key={`${dossier.targetNodeId}-${maxHops}-${includePhoenix}`}
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
@@ -393,7 +563,7 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
           </ReactFlow>
         </div>
 
-        {/* Right Panel: Contributors, Phoenix Chains & Selected Inspector */}
+        {/* Right Panel: Inspector, Contributors, Phoenix Chains & Export Audit */}
         <div className="flex max-h-[580px] flex-col gap-3 overflow-y-auto lg:col-span-4">
           {/* Selected Node or Edge Inspector */}
           {(selectedEntity || selectedEdge) && (
@@ -459,20 +629,51 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
                       )}
                     </div>
                   )}
-                  {selectedEntity.person && (
-                    <div className="space-y-1 rounded-lg bg-slate-50 p-2.5">
-                      {selectedEntity.person.nationality && (
-                        <div>
-                          <span className="font-semibold">Nationality:</span>{" "}
-                          {selectedEntity.person.nationality}
+                  {selectedEntity.person &&
+                    (() => {
+                      const idv = formatIdvStatus(
+                        selectedEntity.person.idvState,
+                      );
+                      return (
+                        <div className="space-y-1.5 rounded-lg bg-slate-50 p-2.5">
+                          {selectedEntity.person.nationality && (
+                            <div>
+                              <span className="font-semibold">
+                                Nationality:
+                              </span>{" "}
+                              {selectedEntity.person.nationality}
+                            </div>
+                          )}
+                          {selectedEntity.person.dobYear && (
+                            <div>
+                              <span className="font-semibold">DOB:</span>{" "}
+                              {selectedEntity.person.dobMonth
+                                ? `${String(selectedEntity.person.dobMonth).padStart(2, "0")}/`
+                                : ""}
+                              {selectedEntity.person.dobYear}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold">ECCTA IDV:</span>
+                            <span
+                              className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] font-semibold ${idv.className}`}
+                            >
+                              {idv.label}
+                            </span>
+                          </div>
+                          {selectedEntity.person.idvVerifiedOn && (
+                            <div>
+                              <span className="font-semibold">
+                                Verified On:
+                              </span>{" "}
+                              <span className="font-mono">
+                                {selectedEntity.person.idvVerifiedOn}
+                              </span>
+                            </div>
+                          )}
                         </div>
-                      )}
-                      <div>
-                        <span className="font-semibold">ECCTA IDV:</span>{" "}
-                        {selectedEntity.person.idvState}
-                      </div>
-                    </div>
-                  )}
+                      );
+                    })()}
                 </div>
               )}
 
@@ -627,6 +828,71 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
               )}
             </div>
           )}
+
+          {/* Export Audit Trail (PostgreSQL 18 SHA-256 Provenance) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <FileCheck2 className="h-3.5 w-3.5 text-slate-600" />
+              Export Audit Log ({exports.length})
+            </div>
+
+            {exports.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">
+                No PDF/A-2u exports recorded for this entity yet.
+              </p>
+            ) : (
+              <div className="mt-2.5 space-y-2">
+                {exports.slice(0, 5).map((rec) => {
+                  const isCopied = copiedSha === rec.pdfSha256;
+                  return (
+                    <div
+                      key={rec.exportId}
+                      className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-slate-700">
+                        <span className="font-semibold uppercase">
+                          PDF/{rec.pdfStandard} · {rec.maxHops}h
+                        </span>
+                        <span className="text-slate-500">
+                          {formatBytes(rec.pdfSizeBytes)}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-1.5 font-mono text-[10px] text-slate-500">
+                        <span
+                          className="truncate"
+                          title={`SHA-256: ${rec.pdfSha256}`}
+                        >
+                          sha256: {rec.pdfSha256.slice(0, 16)}…
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySha(rec.pdfSha256)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100"
+                          title="Copy full SHA-256 hash"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-emerald-600" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="mt-1 font-mono text-[10px] text-slate-400">
+                        {new Date(rec.createdAt).toLocaleString()} · #
+                        {rec.exportId.slice(0, 8)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

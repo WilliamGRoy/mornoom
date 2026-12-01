@@ -13,6 +13,34 @@ export interface EntityNodeData extends Record<string, unknown> {
 
 export type EntityFlowNode = Node<EntityNodeData, "entity">;
 
+function getIdvBadge(idvState?: string, verifiedOn?: string | null) {
+  switch (idvState) {
+    case "verification_shown":
+      return {
+        label: verifiedOn ? `IDV VERIFIED (${verifiedOn})` : "IDV VERIFIED",
+        title: verifiedOn
+          ? `ECCTA identity verification recorded on ${verifiedOn}`
+          : "ECCTA identity verification shown on Companies House register",
+        className: "border-emerald-200 bg-emerald-50 text-emerald-700",
+      };
+    case "verification_ended":
+      return {
+        label: "IDV ENDED",
+        title:
+          "ECCTA identity verification period ended on Companies House register",
+        className: "border-amber-200 bg-amber-50 text-amber-800",
+      };
+    case "no_info_returned":
+      return {
+        label: "IDV NO INFO",
+        title: "No ECCTA identity verification information returned",
+        className: "border-slate-200 bg-slate-100 text-slate-600",
+      };
+    default:
+      return null;
+  }
+}
+
 function EntityNodeComponent({ data, selected }: NodeProps<EntityFlowNode>) {
   const { entity, hop, isTarget, isHighlighted, isDimmed } = data;
   const { flags } = entity;
@@ -51,6 +79,10 @@ function EntityNodeComponent({ data, selected }: NodeProps<EntityFlowNode>) {
           .filter(Boolean)
           .join(" · ") || entity.externalKey
       : entity.externalKey;
+
+  const idvBadge = entity.person
+    ? getIdvBadge(entity.person.idvState, entity.person.idvVerifiedOn)
+    : null;
 
   return (
     <div
@@ -122,6 +154,14 @@ function EntityNodeComponent({ data, selected }: NodeProps<EntityFlowNode>) {
               ACTIVE
             </span>
           )}
+        {idvBadge && (
+          <span
+            className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${idvBadge.className}`}
+            title={idvBadge.title}
+          >
+            {idvBadge.label}
+          </span>
+        )}
       </div>
 
       <Handle

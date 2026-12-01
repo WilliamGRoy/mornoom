@@ -1,1 +1,25 @@
-/target
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Node / Vite frontend
+node_modules/
+**/node_modules/
+web/dist/
+web/.vite/
+
+# Local data, graph snapshots, and exported PDFs
+dev-data/
+*.csr
+*.ppr
+ppr.bin
+
+# Environment, IDE & OS files
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

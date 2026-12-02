@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -69,17 +69,24 @@ struct Args {
     /// Typst CLI executable name or full path
     #[arg(long, env = "TYPST_BIN", default_value = "typst")]
     typst_bin: String,
+
+    #[arg(long, env = "INTERNAL_API_TOKEN")]
+    internal_api_token: Option<String>,
 }
 
 struct GraphSnapshot {
     csr: MmapCsr,
     ppr_scores: Vec<f32>,
     ppr_file: Option<MmapPprScores>,
+    live_ppr_scores: ArcSwapOption<Vec<f32>>,
     delta: RwLock<DeltaOverlay>,
 }
 
 impl GraphSnapshot {
     fn score_0_to_100(&self, node_id: u32) -> f32 {
+        if let Some(live) = self.live_ppr_scores.load().as_ref() {
+            return live.get(node_id as usize).copied().unwrap_or(0.0);
+        }
         if let Some(ref ppr) = self.ppr_file {
             ppr.score_0_to_100(node_id)
         } else {
@@ -91,8 +98,11 @@ impl GraphSnapshot {
 struct AppState {
     db: PgPool,
     snapshot: Arc<ArcSwap<GraphSnapshot>>,
+    csr_path: PathBuf,
+    ppr_path: PathBuf,
     dossier_template_path: PathBuf,
     typst_bin: String,
+    internal_api_token: Option<String>,
 }
 
 struct ApiError {
@@ -129,6 +139,48 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn load_graph_snapshot(csr_path: &FsPath, ppr_path: &FsPath) -> Result<GraphSnapshot> {
+    let csr = MmapCsr::open(csr_path)
+        .with_context(|| format!("opening CSR snapshot at {}", csr_path.display()))?;
+
+    let (ppr_file, ppr_scores) = if ppr_path.exists() {
+        let pf = MmapPprScores::open(ppr_path)
+            .with_context(|| format!("opening PPR file at {}", ppr_path.display()))?;
+
+        let matches_csr = pf.header.node_count as usize == csr.node_count()
+            && pf.header.watermark_seq == csr.header.watermark_seq;
+
+        if matches_csr {
+            (Some(pf), Vec::new())
+        } else {
+            eprintln!(
+                "[warn] Stale PPR file {} (nodes={}, watermark={}) != CSR (nodes={}, watermark={}); recomputing in-memory",
+                ppr_path.display(),
+                pf.header.node_count,
+                pf.header.watermark_seq,
+                csr.node_count(),
+                csr.header.watermark_seq,
+            );
+            let overlay = DeltaOverlay::new(csr.header.watermark_seq, csr.node_count());
+            let view = LiveGraphView::new(&csr, &overlay);
+            (None, compute_6hop_ppr_scores(&view))
+        }
+    } else {
+        let overlay = DeltaOverlay::new(csr.header.watermark_seq, csr.node_count());
+        let view = LiveGraphView::new(&csr, &overlay);
+        (None, compute_6hop_ppr_scores(&view))
+    };
+
+    let delta = RwLock::new(DeltaOverlay::new(csr.header.watermark_seq, csr.node_count()));
+    Ok(GraphSnapshot {
+        csr,
+        ppr_scores,
+        ppr_file,
+        live_ppr_scores: ArcSwapOption::empty(),
+        delta,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -154,18 +206,17 @@ async fn main() -> Result<()> {
     };
 
     let delta = RwLock::new(DeltaOverlay::new(csr.header.watermark_seq, csr.node_count()));
-    let snapshot = Arc::new(ArcSwap::from_pointee(GraphSnapshot {
-        csr,
-        ppr_scores,
-        ppr_file,
-        delta,
-    }));
+    let initial_snapshot = load_graph_snapshot(&args.csr_path, &args.ppr_path)?;
+    let snapshot = Arc::new(ArcSwap::from_pointee(initial_snapshot));
 
     let state = Arc::new(AppState {
         db,
         snapshot,
+        csr_path: args.csr_path,
+        ppr_path: args.ppr_path,
         dossier_template_path: args.dossier_template_path,
         typst_bin: args.typst_bin,
+        internal_api_token: args.internal_api_token,
     });
 
     let app = Router::new()
@@ -184,6 +235,8 @@ async fn main() -> Result<()> {
         .route("/api/v1/alerts", get(list_alerts))
         .route("/api/v1/alerts/stream", get(stream_alerts_sse))
         .route("/api/v1/alerts/{id}/read", post(mark_alert_read))
+        .route("/api/v1/internal/delta/flag", post(apply_delta_flag))
+        .route("/api/v1/internal/snapshot/reload", post(reload_snapshot))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(args.bind_addr)
@@ -1223,7 +1276,7 @@ async fn export_dossier_pdf(
 
     let snapshot_watermark = dossier.provenance.snapshot_watermark_seq;
     // Update to read the live DeltaOverlay sequence once streaming delta writes are wired
-    let delta_seq = snapshot_watermark;
+    let delta_seq = snap.delta.read().last_applied_seq;
 
     let payload = DossierExportPayload {
         export_id: export_id.clone(),
@@ -1564,4 +1617,280 @@ async fn stream_alerts_sse(
             .interval(Duration::from_secs(15))
             .text("ping"),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Phase 4: Live DeltaOverlay Mutations & Zero-Downtime Snapshot Reload
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeltaFlagRequest {
+    node_id: u32,
+    /// One of: "disqualified", "sanctioned", "insolvent", "active"
+    flag: String,
+    #[serde(default = "default_flag_enabled")]
+    enabled: bool,
+    reason: Option<String>,
+}
+
+fn default_flag_enabled() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeltaFlagResponseDto {
+    node_id: u32,
+    entity_label: String,
+    flag: String,
+    enabled: bool,
+    delta_seq: i64,
+    recompute_ms: f64,
+    impacted_watched_count: usize,
+    alerts_emitted: Vec<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotReloadResponseDto {
+    reloaded: bool,
+    node_count: usize,
+    watermark_seq: i64,
+    used_mmap_ppr: bool,
+}
+
+fn check_internal_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(ref expected) = state.internal_api_token {
+        let provided = headers
+            .get("x-mornoom-internal-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return Err(ApiError {
+                status: StatusCode::UNAUTHORIZED,
+                message: "missing or invalid x-mornoom-internal-token".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn apply_delta_flag(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DeltaFlagRequest>,
+) -> Result<Json<DeltaFlagResponseDto>, ApiError> {
+    check_internal_token(&state, &headers)?;
+
+    let flag_key = req.flag.trim().to_ascii_lowercase();
+    let flag_bit = match flag_key.as_str() {
+        "disqualified" => NodeMeta::FLAG_DISQUALIFIED,
+        "sanctioned" => NodeMeta::FLAG_SANCTIONED,
+        "insolvent" => NodeMeta::FLAG_INSOLVENT,
+        "active" => NodeMeta::FLAG_ACTIVE,
+        _ => {
+            return Err(ApiError::bad_request(
+                "flag must be one of: disqualified, sanctioned, insolvent, active",
+            ));
+        }
+    };
+
+    let snap = state.snapshot.load_full();
+    let snap_for_task = Arc::clone(&snap);
+    let node_id = req.node_id;
+    let enabled = req.enabled;
+
+    let (delta_seq, reachable_hops, recompute_ms) =
+        tokio::task::spawn_blocking(move || -> Result<(i64, FxHashMap<u32, u8>, f64), ApiError> {
+            let t0 = Instant::now();
+
+            // 1. Mutate DeltaOverlay in memory and advance delta_seq
+            let new_seq = {
+                let mut delta = snap_for_task.delta.write();
+                let total_nodes = snap_for_task.csr.node_count() + delta.extra_node_meta.len();
+                if (node_id as usize) >= total_nodes {
+                    return Err(ApiError::not_found(format!(
+                        "node {node_id} does not exist in active snapshot"
+                    )));
+                }
+                if enabled {
+                    delta.set_node_flags(node_id, flag_bit, 0);
+                } else {
+                    delta.set_node_flags(node_id, 0, flag_bit);
+                }
+                delta.last_applied_seq += 1;
+                delta.last_applied_seq
+            };
+
+            // 2. Recompute live 6-hop PPR and find impacted nodes within 4 hops (skipping supernode fan-out)
+            let (new_scores, hop_of) = {
+                let delta = snap_for_task.delta.read();
+                let view = LiveGraphView::new(&snap_for_task.csr, &delta);
+                let scores = compute_6hop_ppr_scores(&view);
+
+                let mut hops: FxHashMap<u32, u8> = FxHashMap::default();
+                let mut queue = VecDeque::new();
+                hops.insert(node_id, 0);
+                queue.push_back((node_id, 0u8));
+
+                while let Some((curr, d)) = queue.pop_front() {
+                    if d >= 4 {
+                        continue;
+                    }
+                    if curr != node_id && view.node_meta(curr).is_supernode() {
+                        continue;
+                    }
+                    let next_d = d + 1;
+                    let mut visit = |nbr: u32| {
+                        if !hops.contains_key(&nbr) {
+                            hops.insert(nbr, next_d);
+                            queue.push_back((nbr, next_d));
+                        }
+                    };
+                    view.for_each_out(curr, |dst, _| visit(dst));
+                    view.for_each_in(curr, |src, _| visit(src));
+                }
+
+                (scores, hops)
+            };
+
+            // 3. Publish recomputed PPR scores lock-free
+            snap_for_task
+                .live_ppr_scores
+                .store(Some(Arc::new(new_scores)));
+
+            Ok((new_seq, hop_of, t0.elapsed().as_secs_f64() * 1000.0))
+        })
+        .await
+        .map_err(ApiError::internal)??;
+
+    let entity_label: String = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT display_name FROM canonical_persons WHERE node_id = $1),
+            (SELECT company_name FROM companies WHERE node_id = $1),
+            (SELECT external_key FROM graph_nodes WHERE node_id = $1),
+            'Node #' || $1::text
+        )",
+    )
+    .bind(node_id as i32)
+    .fetch_one(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let reachable_i32: Vec<i32> = reachable_hops
+        .keys()
+        .filter_map(|&id| i32::try_from(id).ok())
+        .collect();
+
+    #[derive(sqlx::FromRow)]
+    struct WatchedRow {
+        company_number: String,
+        company_name: String,
+        node_id: i32,
+    }
+
+    let watched_rows = sqlx::query_as::<_, WatchedRow>(
+        "SELECT w.company_number, c.company_name, w.node_id
+         FROM watched_companies w
+         JOIN companies c ON c.company_number = w.company_number
+         WHERE w.node_id = ANY($1)",
+    )
+    .bind(&reachable_i32)
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let mut alerts_emitted = Vec::new();
+    let is_risk_flag = matches!(flag_key.as_str(), "disqualified" | "sanctioned" | "insolvent");
+
+    if enabled && is_risk_flag {
+        for w in &watched_rows {
+            let Ok(uid) = u32::try_from(w.node_id) else {
+                continue;
+            };
+            let hops = reachable_hops.get(&uid).copied().unwrap_or(0);
+            let new_ppr = snap.score_0_to_100(uid);
+
+            let severity = if matches!(flag_key.as_str(), "sanctioned" | "disqualified")
+                && (hops <= 1 || new_ppr >= 75.0)
+            {
+                "critical"
+            } else if hops <= 2 || new_ppr >= 45.0 {
+                "high"
+            } else {
+                "elevated"
+            };
+
+            let title = format!(
+                "{} flagged {} ({} hop{})",
+                entity_label,
+                flag_key.to_ascii_uppercase(),
+                hops,
+                if hops == 1 { "" } else { "s" }
+            );
+            let reason_suffix = req
+                .reason
+                .as_deref()
+                .map(|r| format!(" — {r}"))
+                .unwrap_or_default();
+            let detail = format!(
+                "Live DeltaOverlay seq #{delta_seq}: {entity_label} (node #{node_id}) marked {flag_key} at {hops} hop(s) from {} ({}). Recomputed PPR: {new_ppr:.1}/100.{reason_suffix}",
+                w.company_name, w.company_number
+            );
+
+            // Insert triggers trg_notify_mornoom_alert -> pg_notify('mornoom_alerts') -> SSE
+            let alert_id: i64 = sqlx::query_scalar(
+                "INSERT INTO risk_alerts (company_number, company_name, severity, title, detail, ppr_score_100)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 RETURNING alert_id",
+            )
+            .bind(&w.company_number)
+            .bind(&w.company_name)
+            .bind(severity)
+            .bind(&title)
+            .bind(&detail)
+            .bind(new_ppr)
+            .fetch_one(&state.db)
+            .await
+            .map_err(ApiError::internal)?;
+
+            alerts_emitted.push(alert_id);
+        }
+    }
+
+    Ok(Json(DeltaFlagResponseDto {
+        node_id,
+        entity_label,
+        flag: flag_key,
+        enabled,
+        delta_seq,
+        recompute_ms,
+        impacted_watched_count: watched_rows.len(),
+        alerts_emitted,
+    }))
+}
+
+async fn reload_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<SnapshotReloadResponseDto>, ApiError> {
+    check_internal_token(&state, &headers)?;
+
+    let csr_path = state.csr_path.clone();
+    let ppr_path = state.ppr_path.clone();
+
+    let new_snap = tokio::task::spawn_blocking(move || load_graph_snapshot(&csr_path, &ppr_path))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+
+    let resp = SnapshotReloadResponseDto {
+        reloaded: true,
+        node_count: new_snap.csr.node_count(),
+        watermark_seq: new_snap.csr.header.watermark_seq,
+        used_mmap_ppr: new_snap.ppr_file.is_some(),
+    };
+
+    state.snapshot.store(Arc::new(new_snap));
+    Ok(Json(resp))
 }

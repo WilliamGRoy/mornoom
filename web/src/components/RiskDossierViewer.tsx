@@ -370,6 +370,7 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
             entity,
             hop,
             isTarget,
+            targetRiskBand: isTarget ? dossier.riskSummary.riskBand : undefined,
             isHighlighted,
             isDimmed,
           },

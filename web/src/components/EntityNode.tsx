@@ -1,12 +1,13 @@
 import React, { memo } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { Building2, MapPin, ShieldAlert, User } from "lucide-react";
-import type { DossierEntityDto } from "../types/dossier";
+import type { DossierEntityDto, RiskBand } from "../types/dossier";
 
 export interface EntityNodeData extends Record<string, unknown> {
   entity: DossierEntityDto;
   hop: number;
   isTarget: boolean;
+  targetRiskBand?: RiskBand;
   isHighlighted: boolean;
   isDimmed: boolean;
 }
@@ -42,19 +43,22 @@ function getIdvBadge(idvState?: string, verifiedOn?: string | null) {
 }
 
 function EntityNodeComponent({ data, selected }: NodeProps<EntityFlowNode>) {
-  const { entity, hop, isTarget, isHighlighted, isDimmed } = data;
+  const { entity, hop, isTarget, targetRiskBand, isHighlighted, isDimmed } =
+    data;
   const { flags } = entity;
 
   const hasCriticalRisk = flags.sanctioned || flags.disqualified;
   const hasInsolvency = flags.insolvent;
+  const hasPropagatedRisk =
+    isTarget && (targetRiskBand === "critical" || targetRiskBand === "high");
 
   const borderClass = selected
     ? "border-sky-600 ring-2 ring-sky-500/30"
     : isHighlighted
       ? "border-amber-500 ring-2 ring-amber-400/40"
-      : hasCriticalRisk
+      : hasCriticalRisk || (isTarget && targetRiskBand === "critical")
         ? "border-rose-500 bg-rose-50/50"
-        : hasInsolvency
+        : hasInsolvency || (isTarget && targetRiskBand === "high")
           ? "border-orange-400 bg-orange-50/40"
           : isTarget
             ? "border-slate-900 bg-slate-50"
@@ -150,10 +154,27 @@ function EntityNodeComponent({ data, selected }: NodeProps<EntityFlowNode>) {
           !hasCriticalRisk &&
           !hasInsolvency &&
           entity.kind === "company" && (
-            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                hasPropagatedRisk
+                  ? "bg-slate-100 text-slate-700"
+                  : "bg-emerald-50 text-emerald-700"
+              }`}
+            >
               ACTIVE
             </span>
           )}
+        {hasPropagatedRisk && (
+          <span
+            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+              targetRiskBand === "critical"
+                ? "bg-rose-100 text-rose-800"
+                : "bg-orange-100 text-orange-800"
+            }`}
+          >
+            NETWORK {targetRiskBand}
+          </span>
+        )}
         {idvBadge && (
           <span
             className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${idvBadge.className}`}

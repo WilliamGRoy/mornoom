@@ -57,6 +57,9 @@ type HighlightSelection =
   | { kind: "phoenix"; index: number };
 
 const NODE_TYPES = { entity: EntityNode };
+const DEFAULT_EDGE_OPTIONS = {
+  animated: false,
+};
 
 const RISK_BADGE_STYLES: Record<RiskBand, string> = {
   low: "bg-emerald-100 text-emerald-800 border-emerald-200",
@@ -149,9 +152,13 @@ function formatYearRange(
 
 export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
   companyNumber,
-  maxHops = 3,
+  maxHops: initialMaxHops = 3,
   includePhoenix = true,
 }) => {
+  const [maxHops, setMaxHops] = useState<number>(initialMaxHops);
+  const [maxNodes, setMaxNodes] = useState<number>(500);
+  const [skipSupernodes, setSkipSupernodes] = useState<boolean>(true);
+
   const [dossier, setDossier] = useState<CompanyRiskDossierDto | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -167,6 +174,10 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
   const [exports, setExports] = useState<ExportAuditRecordDto[]>([]);
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMaxHops(initialMaxHops);
+  }, [initialMaxHops]);
 
   const loadExports = useCallback(
     async (coNum: string, signal?: AbortSignal) => {
@@ -188,27 +199,23 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
   );
 
   useEffect(() => {
-    const cleaned = companyNumber.trim();
-    if (!cleaned) return;
+    const trimmed = companyNumber.trim();
+    if (!trimmed) return;
 
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    setExportError(null);
-    setHighlight({ kind: "none" });
-    setSelectedEntity(null);
-    setSelectedEdge(null);
 
     const params = new URLSearchParams({
       maxHops: String(maxHops),
+      maxNodes: String(maxNodes),
+      skipSupernodes: String(skipSupernodes),
       includePhoenix: String(includePhoenix),
     });
 
     fetch(
-      `/api/v1/companies/${encodeURIComponent(cleaned)}/dossier?${params.toString()}`,
-      {
-        signal: controller.signal,
-      },
+      `/api/v1/companies/${encodeURIComponent(trimmed)}/dossier?${params.toString()}`,
+      { signal: controller.signal },
     )
       .then(async (res) => {
         if (!res.ok) {
@@ -217,13 +224,19 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         }
         return (await res.json()) as CompanyRiskDossierDto;
       })
-      .then((data: CompanyRiskDossierDto) => {
+      .then((data) => {
         setDossier(data);
-        setSelectedEntity(data.entities[String(data.targetNodeId)] ?? null);
+        setHighlight({ kind: "none" });
+        setSelectedEntity(null);
+        setSelectedEdge(null);
+        const coNum =
+          data.entities[String(data.targetNodeId)]?.company?.companyNumber ??
+          trimmed;
+        void loadExports(coNum, controller.signal);
       })
       .catch((err: unknown) => {
         if ((err as Error).name !== "AbortError") {
-          setError((err as Error).message || "Failed to load dossier");
+          setError((err as Error).message || String(err));
         }
       })
       .finally(() => {
@@ -232,10 +245,15 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         }
       });
 
-    void loadExports(cleaned, controller.signal);
-
     return () => controller.abort();
-  }, [companyNumber, maxHops, includePhoenix, loadExports]);
+  }, [
+    companyNumber,
+    maxHops,
+    maxNodes,
+    skipSupernodes,
+    includePhoenix,
+    loadExports,
+  ]);
 
   const handleExportPdf = async () => {
     if (!dossier) return;
@@ -290,6 +308,24 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
       // Clipboard API unavailable in restricted context
     }
   };
+
+  const handleNodeClick = useCallback(
+    (_evt: React.MouseEvent, node: { id: string }) => {
+      if (!dossier) return;
+      setSelectedEdge(null);
+      setSelectedEntity(dossier.entities[node.id] ?? null);
+    },
+    [dossier],
+  );
+
+  const handleEdgeClick = useCallback((_evt: React.MouseEvent, edge: Edge) => {
+    const raw = (edge.data as { rawEdge?: DossierEdgeDto } | undefined)
+      ?.rawEdge;
+    if (raw) {
+      setSelectedEntity(null);
+      setSelectedEdge(raw);
+    }
+  }, []);
 
   const highlightedPathSet = useMemo<Set<number> | null>(() => {
     if (!dossier || highlight.kind === "none") return null;
@@ -414,7 +450,7 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
     return { nodes: flowNodes, edges: flowEdges };
   }, [dossier, highlightedPathSet, highlightedEdgePairs]);
 
-  if (loading) {
+  if (loading && !dossier) {
     return (
       <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-600">
         Loading risk dossier for {companyNumber}…
@@ -452,6 +488,9 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
             >
               {band}
             </span>
+            {loading && (
+              <Loader2 className="h-4 w-4 animate-spin text-slate-400" />
+            )}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-slate-500">
             <span>
@@ -462,6 +501,9 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
               {dossier.riskSummary.nearestRiskHops != null
                 ? `${dossier.riskSummary.nearestRiskHops} hop(s)`
                 : "none in subgraph"}
+            </span>
+            <span>
+              Graph: {nodes.length} nodes · {edges.length} edges
             </span>
             <span>
               Traversal: {dossier.provenance.traversalMs.toFixed(2)} ms
@@ -518,6 +560,59 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
         </div>
       </div>
 
+      {/* Traversal Controls Bar (1–10 Hops, Max Nodes Cap, Supernode Filter) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-sm">
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+          <label className="flex items-center gap-2 font-medium">
+            <span className="w-16 font-mono">Hops: {maxHops}</span>
+            <input
+              type="range"
+              min={1}
+              max={10}
+              value={maxHops}
+              onChange={(e) => setMaxHops(Number(e.target.value))}
+              className="w-28 accent-slate-900"
+            />
+          </label>
+
+          <label className="flex items-center gap-1.5 font-medium">
+            <span>Cap</span>
+            <select
+              value={maxNodes}
+              onChange={(e) => setMaxNodes(Number(e.target.value))}
+              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
+            >
+              <option value={200}>200 nodes</option>
+              <option value={500}>500 nodes</option>
+              <option value={1000}>1,000 nodes</option>
+            </select>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-1.5 font-medium">
+            <input
+              type="checkbox"
+              checked={skipSupernodes}
+              onChange={(e) => setSkipSupernodes(e.target.checked)}
+              className="rounded border-slate-300 accent-slate-900"
+            />
+            <span>Skip supernodes</span>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {dossier.provenance.truncated && (
+            <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900">
+              Capped at {maxNodes} nodes
+            </span>
+          )}
+          {dossier.provenance.supernodesSkipped > 0 && (
+            <span className="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs text-slate-700">
+              {dossier.provenance.supernodesSkipped} supernode(s) held
+            </span>
+          )}
+        </div>
+      </div>
+
       {exportError && (
         <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
           <div>
@@ -539,24 +634,15 @@ export const RiskDossierViewer: React.FC<RiskDossierViewerProps> = ({
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="h-[580px] overflow-hidden rounded-xl border border-slate-200 bg-slate-50 shadow-sm lg:col-span-8">
           <ReactFlow
-            key={`${dossier.targetNodeId}-${maxHops}-${includePhoenix}`}
+            key={`${dossier.targetNodeId}-${maxHops}-${maxNodes}-${skipSupernodes}-${includePhoenix}`}
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
+            defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
+            onlyRenderVisibleElements
             fitView
-            onNodeClick={(_evt, node) => {
-              setSelectedEdge(null);
-              setSelectedEntity(dossier.entities[node.id] ?? null);
-            }}
-            onEdgeClick={(_evt, edge) => {
-              const raw = (
-                edge.data as { rawEdge?: DossierEdgeDto } | undefined
-              )?.rawEdge;
-              if (raw) {
-                setSelectedEntity(null);
-                setSelectedEdge(raw);
-              }
-            }}
+            onNodeClick={handleNodeClick}
+            onEdgeClick={handleEdgeClick}
           >
             <Background gap={18} size={1} color="#cbd5e1" />
             <Controls />

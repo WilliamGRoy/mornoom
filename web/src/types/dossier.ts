@@ -82,6 +82,8 @@ export interface ProvenanceDto {
   traversalMs: number;
   snapshotWatermarkSeq: number;
   generatedAt: string;
+  truncated: boolean;
+  supernodesSkipped: number;
 }
 
 export interface CompanyRiskDossierDto {

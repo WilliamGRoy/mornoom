@@ -384,10 +384,14 @@ async fn search_companies(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DossierQuery {
-    #[serde(default = "default_max_hops")]
+    #[serde(default = "default_max_hops", alias = "hops")]
     max_hops: u8,
     #[serde(default = "default_include_phoenix")]
     include_phoenix: bool,
+    #[serde(default = "default_max_nodes", alias = "max_nodes")]
+    max_nodes: usize,
+    #[serde(default = "default_skip_supernodes", alias = "skip_supernodes")]
+    skip_supernodes: bool,
 }
 
 fn default_max_hops() -> u8 {
@@ -395,6 +399,14 @@ fn default_max_hops() -> u8 {
 }
 
 fn default_include_phoenix() -> bool {
+    true
+}
+
+fn default_max_nodes() -> usize {
+    500
+}
+
+fn default_skip_supernodes() -> bool {
     true
 }
 
@@ -495,6 +507,8 @@ struct ProvenanceDto {
     traversal_ms: f64,
     snapshot_watermark_seq: i64,
     generated_at: DateTime<Utc>,
+    truncated: bool,
+    supernodes_skipped: usize,
 }
 
 #[derive(Serialize)]
@@ -522,6 +536,8 @@ struct TraversalResult {
     subgraph_edges: Vec<(u32, u32, PackedEdgeAttr)>,
     watermark_seq: i64,
     traversal_ms: f64,
+    truncated: bool,
+    supernodes_skipped: usize,
 }
 
 #[derive(sqlx::FromRow)]
@@ -563,16 +579,19 @@ async fn get_company_dossier(
         &raw_number,
         query.max_hops,
         query.include_phoenix,
+        query.max_nodes,
+        query.skip_supernodes,
     )
     .await?;
     Ok(Json(dossier))
 }
-
 async fn build_company_dossier(
     state: &AppState,
     raw_number: &str,
     max_hops: u8,
     include_phoenix: bool,
+    max_nodes: usize,
+    skip_supernodes: bool,
 ) -> Result<CompanyRiskDossierDto, ApiError> {
     let company_number = normalize_uk_company_number(raw_number)
         .ok_or_else(|| ApiError::bad_request("invalid UK company number"))?;
@@ -585,7 +604,9 @@ async fn build_company_dossier(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::not_found(format!("company {company_number} not found")))?;
-
+let max_hops = max_hops.clamp(1, 10);
+    let max_nodes = max_nodes.clamp(10, 5_000);
+    let snap = state.snapshot.load_full();
     let target_node_id = u32::try_from(target_node_id_i32)
         .map_err(|_| ApiError::internal("invalid node_id"))?;
 
@@ -622,49 +643,58 @@ async fn build_company_dossier(
         let mut nearest_risk_path: Option<Vec<u32>> = None;
         let mut nearest_risk_hops: Option<u8> = None;
 
-const MAX_BFS_NODES: usize = 120;
+let mut truncated = false;
+        let mut supernodes_skipped: usize = 0;
 
         while let Some((curr, d)) = queue.pop_front() {
-            if d >= max_hops || hop_of.len() >= MAX_BFS_NODES {
+            if d >= max_hops {
                 continue;
             }
             // Keep supernodes (e.g. virtual offices) visible as leaf nodes without fanning out
-            if curr != target_node_id && view.node_meta(curr).is_supernode() {
+            if skip_supernodes && curr != target_node_id && view.node_meta(curr).is_supernode() {
+                supernodes_skipped += 1;
                 continue;
             }
             let next_d = d + 1;
             let mut visit_nbr = |nbr: u32| {
-                if hop_of.len() >= MAX_BFS_NODES {
+                if hop_of.contains_key(&nbr) {
                     return;
                 }
                 let n_meta = view.node_meta(nbr);
-                if n_meta.is_supernode() && next_d > 2 {
+                if skip_supernodes && n_meta.is_supernode() && next_d > 2 {
+                    supernodes_skipped += 1;
                     return;
                 }
-                if !hop_of.contains_key(&nbr) {
-                    hop_of.insert(nbr, next_d);
-                    parent.insert(nbr, curr);
-                    queue.push_back((nbr, next_d));
+                if hop_of.len() >= max_nodes {
+                    truncated = true;
+                    return;
+                }
+                hop_of.insert(nbr, next_d);
+                parent.insert(nbr, curr);
+                queue.push_back((nbr, next_d));
 
-                    if nbr != target_node_id
-                        && (n_meta.is_sanctioned() || n_meta.is_disqualified())
-                        && nearest_risk_hops.is_none()
-                    {
-                        nearest_risk_hops = Some(next_d);
-                        let mut p = Vec::new();
-                        let mut c = Some(nbr);
-                        while let Some(node) = c {
-                            p.push(node);
-                            c = parent.get(&node).copied();
-                        }
-                        p.reverse();
-                        nearest_risk_path = Some(p);
+                if nbr != target_node_id
+                    && (n_meta.is_sanctioned() || n_meta.is_disqualified())
+                    && nearest_risk_hops.is_none()
+                {
+                    nearest_risk_hops = Some(next_d);
+                    let mut p = Vec::new();
+                    let mut c = Some(nbr);
+                    while let Some(node) = c {
+                        p.push(node);
+                        c = parent.get(&node).copied();
                     }
+                    p.reverse();
+                    nearest_risk_path = Some(p);
                 }
             };
 
             view.for_each_out(curr, |dst, _| visit_nbr(dst));
             view.for_each_in(curr, |src, _| visit_nbr(src));
+
+            if truncated {
+                break;
+            }
         }
 
         // Collect all nodes participating in the local subgraph, contributors, or phoenix chains
@@ -709,6 +739,8 @@ const MAX_BFS_NODES: usize = 120;
             subgraph_edges,
             watermark_seq: snap.csr.header.watermark_seq,
             traversal_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            truncated,
+            supernodes_skipped, 
         })
     })
     .await
@@ -927,10 +959,12 @@ const MAX_BFS_NODES: usize = 120;
         phoenix: phoenix_dto,
         entities,
         edges,
-        provenance: ProvenanceDto {
+provenance: ProvenanceDto {
             traversal_ms: trav.traversal_ms,
             snapshot_watermark_seq: trav.watermark_seq,
             generated_at: Utc::now(),
+            truncated: trav.truncated,
+            supernodes_skipped: trav.supernodes_skipped,
         },
     })
 }
@@ -1148,11 +1182,12 @@ async fn export_dossier_pdf(
     Path(raw_number): Path<String>,
     Query(query): Query<ExportDossierQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let max_hops = query.max_hops.clamp(1, 6);
+let max_hops = query.max_hops.clamp(1, 10);
     let include_phoenix = query.include_phoenix;
     let pdf_standard = sanitize_pdf_standard(query.pdf_standard.as_deref());
 
-    let dossier = build_company_dossier(&state, &raw_number, max_hops, include_phoenix).await?;
+    let dossier =
+        build_company_dossier(&state, &raw_number, max_hops, include_phoenix, 120, true).await?;
 
     // Mint a time-ordered UUIDv7 natively in PostgreSQL 18
     let export_id: String = sqlx::query_scalar("SELECT uuidv7()::text")

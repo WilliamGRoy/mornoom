@@ -408,8 +408,9 @@ async fn process_envelope(
             return Ok(false);
         };
 
-        let verified_on = idv
-            .get("appointment_verification_statement_date")
+let verified_on = idv
+            .get("appointment_verification_start_on")
+            .or_else(|| idv.get("identity_verified_on"))
             .and_then(Value::as_str)
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
         let ended_on = idv

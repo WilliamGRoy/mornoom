@@ -141,8 +141,26 @@ async fn main() -> Result<()> {
     )?;
 
     // 2. Optional Pass 2: PSC NDJSON filtered strictly to our sampled companies
+// 2. Optional Pass 2: PSC NDJSON file OR directory of PSC snapshot parts
     if let Some(ref psc_path) = args.psc_ndjson {
-        ingest_psc_ndjson(psc_path, &mut g)?;
+        if psc_path.is_dir() {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(psc_path)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension().and_then(|s| s.to_str()),
+                            Some("txt" | "ndjson" | "json")
+                        )
+                })
+                .collect();
+            files.sort();
+            for f in files {
+                ingest_psc_ndjson(&f, &mut g)?;
+            }
+        } else {
+            ingest_psc_ndjson(psc_path, &mut g)?;
+        }
     }
 
     // 3. Deduplicate edges for both CSR compilation and Postgres PRIMARY KEY integrity
@@ -216,10 +234,10 @@ fn ingest_companies_csv(
         .flexible(true)
         .from_reader(BufReader::with_capacity(1 << 20, file));
 
-    let headers: Vec<String> = rdr
+let headers: Vec<String> = rdr
         .headers()?
         .iter()
-        .map(|h| h.trim().to_string())
+        .map(|h| h.trim_start_matches('\u{feff}').trim().to_string())
         .collect();
     let col = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
 
@@ -266,12 +284,17 @@ fn ingest_companies_csv(
         }
 
         let status_str = i_status.and_then(|i| rec.get(i)).unwrap_or("").trim().to_ascii_lowercase();
-        let (status_code, status_flags) = if status_str.starts_with("active") {
-            (1i16, NodeMeta::FLAG_ACTIVE)
-        } else if status_str.contains("liquidation") || status_str.contains("insolvency") {
-            (3i16, NodeMeta::FLAG_INSOLVENT)
-        } else if status_str.contains("administration") || status_str.contains("receivership") {
+let (status_code, status_flags) = if status_str.contains("receiver")
+            || status_str.contains("administration")
+        {
             (4i16, NodeMeta::FLAG_INSOLVENT)
+        } else if status_str.contains("liquidation")
+            || status_str.contains("insolvency")
+            || status_str.contains("voluntary arrangement")
+        {
+            (3i16, NodeMeta::FLAG_INSOLVENT)
+        } else if status_str.starts_with("active") {
+            (1i16, NodeMeta::FLAG_ACTIVE)
         } else if status_str.contains("dissolved") {
             (2i16, 0)
         } else {
@@ -601,6 +624,7 @@ fn push_csv_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
+            '\0' => {}
             '"' => out.push_str("\"\""),
             '\r' | '\n' => out.push(' '),
             _ => out.push(ch),
